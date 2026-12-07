@@ -34,6 +34,7 @@ class Group:
     hypothesis: str = ""
     summary: str = ""
     users_affected: int = 0
+    rule: dict = field(default_factory=dict)  # the filter the agent used, empty for the baseline
 
 
 @dataclass
