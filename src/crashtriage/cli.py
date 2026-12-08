@@ -10,10 +10,11 @@ from . import baseline, generator, scoring
 from .models import TriageResult, read_json, read_reports, write_json, write_reports
 
 EVAL_SEEDS = [11, 22, 33, 44, 55]
+HARD_SEEDS = [111, 222, 333, 444, 555]
 
 
 def cmd_generate(args: argparse.Namespace) -> None:
-    reports, labels = generator.make_batch(args.seed, args.n)
+    reports, labels = generator.make_batch(args.seed, args.n, hard=getattr(args, "hard", False))
     out = Path(args.out)
     write_reports(out / "reports.jsonl", reports)
     write_json(out / "labels.json", labels)
@@ -22,8 +23,9 @@ def cmd_generate(args: argparse.Namespace) -> None:
 
 
 def cmd_make_evalset(args: argparse.Namespace) -> None:
-    for i, seed in enumerate(EVAL_SEEDS, start=1):
-        args.seed, args.out = seed, str(Path(args.dir) / f"batch_{i:02d}")
+    folder = args.dir or ("data/eval_hard" if args.hard else "data/eval")
+    for i, seed in enumerate(HARD_SEEDS if args.hard else EVAL_SEEDS, start=1):
+        args.seed, args.out = seed, str(Path(folder) / f"batch_{i:02d}")
         cmd_generate(args)
 
 
@@ -104,54 +106,118 @@ def agent_config(args):
 
 def cmd_run(args: argparse.Namespace) -> None:
     batch = Path(args.batch)
-    out = Path(args.out) if args.out else Path("results") / f"{args.model}-{args.prompt}" / batch.name
+    out = Path(args.out) if args.out else Path("results/scratch") / f"{args.model}-{args.prompt}" / batch.name
     run_one(batch, out, agent_config(args), make_client())
+
+
+def set_name(data_dir: str) -> str:
+    return Path(data_dir).name
+
+
+def summarise(rows: list[dict]) -> dict:
+    scored = [r for r in rows if "f1" in r]
+    if not scored:
+        return {}
+    f1s = [r["f1"] for r in scored]
+    return {
+        "runs": len(scored),
+        "f1": round(statistics.mean(f1s), 4),
+        "f1_sd": round(statistics.stdev(f1s), 4) if len(f1s) > 1 else 0.0,
+        "f1_worst": round(min(f1s), 4),
+        "top3": round(statistics.mean(r["top3"] for r in scored), 4),
+        "cost_usd": round(statistics.mean(r["cost_usd"] for r in scored), 4),
+        "seconds": round(statistics.mean(r["seconds"] for r in scored), 1),
+        "turns": round(statistics.mean(r["turns"] for r in scored), 1),
+        "finished": sum(r["stopped"] == "finished" for r in scored),
+    }
 
 
 def cmd_eval(args: argparse.Namespace) -> None:
     cfg = agent_config(args)
     client = make_client()
-    run_dir = Path(args.results) / f"{args.model}-{args.prompt}"
+    run_dir = Path(args.results) / set_name(args.dir) / f"{args.model}-{args.prompt}"
+    batches = sorted(Path(args.dir).glob("batch_*"))
+    if not batches:
+        sys.exit(f"no batches in {args.dir}, run make-evalset first")
     rows, spent = [], 0.0
-    for batch in sorted(Path(args.dir).glob("batch_*")):
-        if spent > args.budget:
-            print(f"stopping, spent ${spent:.2f} which is over the ${args.budget:.2f} budget")
-            break
-        try:
-            row = run_one(batch, run_dir / batch.name, cfg, client)
-        except Exception as e:  # keep going, one API failure shouldn't lose the other batches
-            print(f"{batch.name}: failed with {type(e).__name__}: {e}")
-            continue
-        rows.append(row)
-        spent += row["cost_usd"]
-    summary = {"model": args.model, "prompt": args.prompt, "effort": args.effort, "runs": rows}
-    if rows:
-        summary["mean"] = {k: round(statistics.mean(r[k] for r in rows), 4)
-                           for k in ("f1", "top3", "cost_usd", "seconds", "turns") if all(k in r for r in rows)}
-        print(f"mean over {len(rows)} batches: {json.dumps(summary['mean'])}")
+    for rep in range(1, args.repeats + 1):
+        for batch in batches:
+            if spent > args.budget:
+                print(f"stopping, spent ${spent:.2f} which is over the ${args.budget:.2f} budget")
+                break
+            try:
+                row = run_one(batch, run_dir / batch.name / f"run_{rep}", cfg, client)
+            except Exception as e:  # one API failure shouldn't lose the rest
+                print(f"{batch.name} run {rep}: failed with {type(e).__name__}: {e}")
+                continue
+            row["run"] = rep
+            rows.append(row)
+            spent += row["cost_usd"]
+    summary = {"set": set_name(args.dir), "data_dir": args.dir, "model": args.model, "prompt": args.prompt,
+               "effort": args.effort, "repeats": args.repeats, "total_cost_usd": round(spent, 4),
+               "mean": summarise(rows), "runs": rows}
     write_json(run_dir / "summary.json", summary)
+    print(f"{len(rows)} runs, ${spent:.2f} total: {json.dumps(summary['mean'])}")
+
+
+def reference_rows(data_dir: Path) -> tuple[dict, dict]:
+    from .oracle import oracle_result
+    hard = data_dir.name.endswith("hard")
+    base, ref = [], []
+    for batch in sorted(data_dir.glob("batch_*")):
+        reports = read_reports(batch / "reports.jsonl")
+        labels = read_json(batch / "labels.json")
+        for rows, result in ((base, baseline.triage_by_top_frame(reports)), (ref, oracle_result(reports, hard))):
+            s = scoring.score(result, reports, labels)
+            rows.append({"f1": s.f1, "top3": s.top3_match, "cost_usd": 0.0, "seconds": 0.0, "turns": 0,
+                         "stopped": "finished"})
+    return summarise(base), summarise(ref)
 
 
 def cmd_compare(args: argparse.Namespace) -> None:
-    f1s, top3s = [], []
-    for batch in sorted(Path(args.dir).glob("batch_*")):
-        reports = read_reports(batch / "reports.jsonl")
-        s = scoring.score(baseline.triage_by_top_frame(reports), reports, read_json(batch / "labels.json"))
-        f1s.append(s.f1)
-        top3s.append(s.top3_match)
-    print("| Method | Batches | Mean B-cubed F1 | Min F1 | Top-3 by users | Cost per batch | Time per batch |")
-    print("| --- | --- | --- | --- | --- | --- | --- |")
-    print(f"| Baseline: first game frame | {len(f1s)} | {statistics.mean(f1s):.3f} | {min(f1s):.3f} | "
-          f"{statistics.mean(top3s):.0%} | $0 | <1s |")
-    for path in sorted(Path(args.results).glob("*/summary.json")):
-        s = read_json(path)
-        runs = [r for r in s["runs"] if "f1" in r]
-        if not runs:
+    print("| Set | Method | Runs | Mean F1 | SD | Worst run | Top-3 by users | Cost per batch | Time per batch |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    for set_dir in sorted(p for p in Path(args.results).iterdir() if p.is_dir() and p.name != "scratch"):
+        summaries = [read_json(s) for s in sorted(set_dir.glob("*/summary.json"))]
+        if not summaries:
             continue
-        print(f"| {s['model']}, prompt {s['prompt']}, effort {s['effort']} | {len(runs)} | "
-              f"{statistics.mean(r['f1'] for r in runs):.3f} | {min(r['f1'] for r in runs):.3f} | "
-              f"{statistics.mean(r['top3'] for r in runs):.0%} | ${statistics.mean(r['cost_usd'] for r in runs):.3f} | "
-              f"{statistics.mean(r['seconds'] for r in runs):.0f}s |")
+        base, ref = reference_rows(Path(summaries[0]["data_dir"]))
+        print(f"| {set_dir.name} | Baseline: first game frame | {base['runs']} | {base['f1']:.3f} | | "
+              f"{base['f1_worst']:.3f} | {base['top3']:.0%} | $0 | <1s |")
+        order = {"haiku": 0, "sonnet": 1}
+        for s in sorted(summaries, key=lambda s: (order.get(s["model"], 9), s["prompt"])):
+            m = s["mean"]
+            if not m:
+                continue
+            print(f"| {set_dir.name} | {s['model']}, prompt {s['prompt']} | {m['runs']} | {m['f1']:.3f} | "
+                  f"{m['f1_sd']:.3f} | {m['f1_worst']:.3f} | {m['top3']:.0%} | ${m['cost_usd']:.3f} | {m['seconds']:.0f}s |")
+        print(f"| {set_dir.name} | Reference: hand-written rules | {ref['runs']} | {ref['f1']:.3f} | | "
+              f"{ref['f1_worst']:.3f} | {ref['top3']:.0%} | | |")
+
+
+def cmd_failures(args: argparse.Namespace) -> None:
+    """Which bugs a config gets wrong across all its runs, and how."""
+    config_dir = Path(args.config)
+    summary = read_json(config_dir / "summary.json")
+    data_dir = Path(summary["data_dir"])
+    tally: dict[str, dict] = {}
+    for result_path in sorted(config_dir.glob("batch_*/run_*/result.json")):
+        batch = result_path.parent.parent.name
+        truth = read_json(data_dir / batch / "labels.json")
+        outcomes = scoring.cause_outcomes(TriageResult.from_dict(read_json(result_path)), truth)
+        for cause, o in outcomes.items():
+            t = tally.setdefault(cause, {"runs": 0, "clean": 0, "split": 0, "merged": 0, "merged_with": {}})
+            t["runs"] += 1
+            t["split"] += o["split"]
+            t["merged"] += bool(o["merged_with"])
+            t["clean"] += not o["split"] and not o["merged_with"]
+            for other in o["merged_with"]:
+                t["merged_with"][other] = t["merged_with"].get(other, 0) + 1
+    print(f"{config_dir}: per bug, across every run it appeared in")
+    for cause, t in sorted(tally.items(), key=lambda kv: kv[1]["clean"] / kv[1]["runs"]):
+        merged = ", ".join(f"{c} x{n}" for c, n in sorted(t["merged_with"].items(), key=lambda kv: -kv[1]))
+        print(f"  {cause:32} clean {t['clean']:2}/{t['runs']:<2} split {t['split']:2}  merged {t['merged']:2}"
+              + (f"  (with {merged})" if merged else ""))
 
 
 # ---------------------------------------------------------------- main
@@ -175,7 +241,8 @@ def main(argv: list[str] | None = None) -> None:
     p.set_defaults(func=cmd_generate)
 
     p = sub.add_parser("make-evalset", help="make the fixed eval batches")
-    p.add_argument("--dir", default="data/eval")
+    p.add_argument("--hard", action="store_true", help="hard version: no thread names, vaguer asserts, decoy breadcrumbs")
+    p.add_argument("--dir", help="default data/eval, or data/eval_hard with --hard")
     p.add_argument("--n", type=int, default=500)
     p.set_defaults(func=cmd_make_evalset)
 
@@ -196,21 +263,25 @@ def main(argv: list[str] | None = None) -> None:
 
     p = sub.add_parser("run", help="run the agent on one batch folder")
     p.add_argument("batch", help="folder with reports.jsonl (labels.json is optional, used for scoring)")
-    p.add_argument("--out", help="output folder, default results/<model>-<prompt>/<batch>")
+    p.add_argument("--out", help="output folder, default results/scratch/<model>-<prompt>/<batch>")
     add_agent_args(p)
     p.set_defaults(func=cmd_run)
 
     p = sub.add_parser("eval", help="run the agent on every eval batch and score it")
     p.add_argument("--dir", default="data/eval")
     p.add_argument("--results", default="results")
-    p.add_argument("--budget", type=float, default=5.0, help="stop starting new batches past this many USD")
+    p.add_argument("--repeats", type=int, default=1, help="runs per batch, to see how much results vary")
+    p.add_argument("--budget", type=float, default=5.0, help="stop starting new runs past this many USD")
     add_agent_args(p)
     p.set_defaults(func=cmd_eval)
 
     p = sub.add_parser("compare", help="print the results table for the README")
-    p.add_argument("--dir", default="data/eval")
     p.add_argument("--results", default="results")
     p.set_defaults(func=cmd_compare)
+
+    p = sub.add_parser("failures", help="which bugs a config splits or merges, across all its runs")
+    p.add_argument("config", help="e.g. results/eval/haiku-v2")
+    p.set_defaults(func=cmd_failures)
 
     args = parser.parse_args(argv)
     args.func(args)

@@ -4,22 +4,9 @@ import pytest
 
 from crashtriage.generator import CAUSES, make_batch
 from crashtriage.scoring import score
+from crashtriage.oracle import HARD, STANDARD, oracle_result
 from crashtriage.tools import TOOLS, Toolbox, ToolError, matches, validate_filter
 
-# the rules I'd write by hand knowing the answers. If these can't score
-# near 1.0 the filter language is missing something the model would need
-ORACLE = [
-    ("save_cloud_mismatch", {"message_contains": "INV2"}),
-    ("vulkan_swapchain_rotation", {"message_contains": "VK_ERROR_OUT_OF_DATE"}),
-    ("ios_oom_lowram", {"exception_contains": "OOM_KILL"}),
-    ("texture_uaf_streaming", {"thread": ["streaming"]}),
-    ("audio_resume_uaf", {"thread": ["audio"]}),
-    ("controller_disconnect_race", {"thread": ["input"]}),
-    ("adreno_driver_shader", {"all_of": [{"gpu_contains": "V@0502"}, {"frame_contains": "vulkan.adreno"}]}),
-    ("pathfinding_stack_overflow", {"frame_contains": "NavMesh::ExpandNode"}),
-    ("iap_callback_after_scene_change", {"top_frame_contains": "StoreScreen::OnPurchaseComplete"}),
-    ("texture_missing_asset", {"top_frame_contains": "TextureCache::Acquire", "breadcrumb_contains": "Canyon_03"}),
-]
 
 
 @pytest.fixture(scope="module")
@@ -35,12 +22,22 @@ def call(box, tool_name, /, **args):
 
 def test_oracle_rules_score_near_perfect(batch):
     reports, labels = batch
-    box = Toolbox(reports)
-    for name, f in ORACLE:
-        call(box, "define_group", name=name, hypothesis="known", filter=f)
-    s = score(box.result(), reports, labels)
+    s = score(oracle_result(reports), reports, labels)
     assert s.f1 > 0.97, s.headline()
     assert s.top3_match == 1.0
+
+
+def test_hard_oracle_still_works():
+    # hard mode must stay solvable, otherwise the comparison is meaningless
+    reports, labels = make_batch(1, 1000, cause_keys=[c.key for c in CAUSES], hard=True)
+    s = score(oracle_result(reports, hard=True), reports, labels)
+    assert s.f1 > 0.95, s.headline()
+    assert s.precision == 1.0
+
+
+def test_oracle_covers_every_cause():
+    keys = {c.key for c in CAUSES}
+    assert {n for n, _ in STANDARD} == keys == {n for n, _ in HARD}
 
 
 def test_every_tool_has_a_handler():

@@ -440,14 +440,47 @@ def sample_profile_for(rng: random.Random, cause: Cause) -> Profile:
 
 # ---------------------------------------------------------------- batches
 
+DECOY_CRUMBS = [
+    (0.30, ["memory_warning"]),
+    (0.20, ["app_background", "app_foreground"]),
+    (0.12, ["orientation_changed"]),
+    (0.10, ["controller_connected: Xbox Wireless", "controller_disconnected"]),
+    (0.10, ["menu_open: store", "iap_purchase_started: gem_pack_s"]),
+]
+
+
+def harden(rng: random.Random, parts: Parts) -> Parts:
+    """Hard mode: same bugs, fewer giveaways. Nothing is removed that a person couldn't
+    still work out from the frames and breadcrumbs."""
+    parts = dict(parts)
+    # worker threads often aren't named in real reports
+    if parts["thread"] != "main":
+        parts["thread"] = f"Thread-{rng.randint(2, 40)}"
+    # assert messages without the detail, so the frames have to do the work
+    if parts["message"].startswith("Assertion failed"):
+        parts["message"] = "Assertion failed"
+    # breadcrumbs that look like clues but turn up everywhere. Never at the end,
+    # so the last thing before the crash is still the real one
+    crumbs = list(parts["breadcrumbs"])
+    for p, events in DECOY_CRUMBS:
+        if rng.random() < p and len(crumbs) > 1:
+            at = rng.randint(0, len(crumbs) - 2)
+            crumbs[at:at] = events
+    parts["breadcrumbs"] = crumbs
+    return parts
+
+
 def make_batch(
     seed: int,
     n_reports: int = 500,
     cause_keys: list[str] | None = None,
-    misc_share: float = 0.03,
+    misc_share: float | None = None,
+    hard: bool = False,
 ) -> tuple[list[CrashReport], dict[str, str]]:
     """Returns (reports, labels). labels maps report_id to cause key, or misc:<function> for one-offs."""
     rng = random.Random(seed)
+    if misc_share is None:
+        misc_share = 0.06 if hard else 0.03
 
     if cause_keys is None:
         k = rng.randint(6, len(CAUSES))
@@ -474,6 +507,9 @@ def make_batch(
     for _ in range(n_misc):
         p = sample_profile(rng)
         drafts.append(("misc", p, MISC.build(rng, p)))
+
+    if hard:
+        drafts = [(key, p, harden(rng, parts)) for key, p, parts in drafts]
 
     # random times across the week, then ids in time order so ids say nothing about the cause
     timed = [(WINDOW_START + timedelta(seconds=rng.randrange(WINDOW_DAYS * 86400)), d) for d in drafts]

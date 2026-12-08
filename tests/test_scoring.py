@@ -44,3 +44,13 @@ def test_groups_ranked_by_users_not_reports():
     result.finalise(reports)
     assert [g.name for g in result.groups] == ["many_users", "many_reports"]
     assert [g.users_affected for g in result.groups] == [2, 1]
+
+
+def test_cause_outcomes_spots_splits_and_merges():
+    from crashtriage.scoring import cause_outcomes
+    truth = {"a1": "a", "a2": "a", "a3": "a", "a4": "a", "b1": "b", "b2": "b", "b3": "b", "c1": "c", "c2": "c"}
+    result = TriageResult(groups=[Group("ab", ["a1", "a2", "a3", "a4", "b1", "b2", "b3"]),
+                                  Group("c_half", ["c1"]), Group("c_other", ["c2"])])
+    out = cause_outcomes(result, truth)
+    assert out["a"]["merged_with"] == ["b"] and not out["a"]["split"]
+    assert out["c"]["split"] and out["c"]["merged_with"] == []

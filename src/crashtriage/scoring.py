@@ -95,6 +95,25 @@ def top_k_match(result: TriageResult, reports: list[CrashReport], truth: dict[st
     return len(set(true_top) & set(pred_top)) / len(true_top) if true_top else 0.0
 
 
+def cause_outcomes(result: TriageResult, truth: dict[str, str], min_other: int = 3) -> dict[str, dict]:
+    """For each real cause: how much of it landed in one group, and which other causes share that group.
+    split means under 95% in one place, merged means its group also holds min_other+ reports of another cause."""
+    members: dict[str, list[str]] = {f"g{i}": g.report_ids for i, g in enumerate(result.groups)}
+    pred, _ = predicted_clusters(result, list(truth))
+    by_cause: dict[str, list[str]] = defaultdict(list)
+    for rid, label in truth.items():
+        if not label.startswith("misc:"):
+            by_cause[label].append(rid)
+    out = {}
+    for cause, rids in by_cause.items():
+        best, hits = Counter(pred[rid] for rid in rids).most_common(1)[0]
+        others = Counter(truth[rid] for rid in members.get(best, []) if rid in truth)
+        merged = sorted(c for c, n in others.items() if c != cause and not c.startswith("misc:") and n >= min_other)
+        share = hits / len(rids)
+        out[cause] = {"share": share, "split": share < 0.95, "merged_with": merged}
+    return out
+
+
 def score(result: TriageResult, reports: list[CrashReport], truth: dict[str, str]) -> Score:
     result.finalise(reports)
     all_ids = [r.report_id for r in reports]
